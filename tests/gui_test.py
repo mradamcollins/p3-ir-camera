@@ -743,3 +743,110 @@ def test_comparison_native_readouts_and_button_zoom():
         assert comparison.split_canvas.raw is None
     finally:
         app.close()
+
+
+@pytest.mark.filterwarnings("ignore:Due to '_pack_'.*:DeprecationWarning")
+def test_control_socket_drives_view_and_radiometry(tmp_path, monkeypatch):
+    """Requests from another thread are applied on the Tk thread by poll()."""
+    import threading
+    import tkinter as tk
+
+    import cv2
+
+    from p3_thermal import client
+    from p3_thermal.app import ThermalApp
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))  # mirror preference
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))  # default image outputs
+    socket_path = tmp_path / "c.sock"
+    if len(str(socket_path)) > 100:
+        pytest.skip("temporary path too long for a Unix socket")
+    root = tk.Tk()
+    errors = []
+    root.report_callback_exception = lambda *args: errors.append(args)
+    app = ThermalApp(root, demo=True, socket_path=socket_path)
+
+    def ask(payload):
+        """Send from a worker thread while this (Tk) thread keeps polling."""
+        result = {}
+        thread = threading.Thread(
+            target=lambda: result.update(client.request(payload, socket_path, 10))
+        )
+        thread.start()
+        deadline = time.monotonic() + 10
+        while thread.is_alive() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        thread.join(0)
+        return result
+
+    try:
+        deadline = time.monotonic() + 12
+        while app.frame is None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.02)
+        assert app.frame is not None
+        state = ask({"op": "display"})["display"]
+        assert state["palette"] == "Inferno" and state["range"] == "auto"
+
+        reply = ask(
+            {
+                "op": "display",
+                "set": {
+                    "palette": "White hot",
+                    "range": [20, 35],
+                    "clahe": True,
+                    "dde": True,
+                    "dde_strength": 2.5,
+                    "rotation_quarters_ccw": 1,
+                    "mirror": True,
+                    "isotherm": {"enabled": True, "min": 40, "max": 1000},
+                },
+            }
+        )
+        assert reply["ok"], reply
+        # The GUI's own widgets and settings changed, not a private copy.
+        assert app.palette.get() == "White hot" and app.settings.palette == "White hot"
+        assert app.fixed_scale.get() and app.settings.range_mode == "Fixed"
+        assert (app.settings.minimum, app.settings.maximum) == (20.0, 35.0)
+        assert app.clahe.get() and app.settings.clahe and app.settings.detail
+        assert app.settings.dde_strength == 2.5
+        assert app.rotation == 1 and app.mirror
+        assert app.analysis.isotherm and app.analysis.iso_min == 40.0
+        assert app.workspace is not None and app.workspace.iso_enabled.get()
+
+        before = app.display_state()
+        bad = ask({"op": "display", "set": {"palette": "Nope", "clahe": False}})
+        assert not bad["ok"] and "palette" in bad["error"]
+        assert app.display_state() == before  # rejected request changed nothing
+
+        shown = ask({"op": "image", "as_shown": True, "scale": 2})
+        assert shown["ok"], shown
+        image = cv2.imread(shown["path"])
+        assert image is not None
+        h, w = app.export_rgb.shape[:2]  # rotated 90°: 256 tall, 192 wide
+        assert (h, w) == (256, 192) and image.shape[0] >= h * 2
+        assert "band" in shown["legend"]  # CLAHE: no single temperature scale
+
+        radiometry = ask(
+            {"op": "radiometry", "set": {"enabled": True, "emissivity": 0.9}}
+        )
+        assert radiometry["ok"], radiometry
+        assert app.analysis.radiometry.enabled
+        assert app.analysis.radiometry.emissivity == 0.9
+        assert app.workspace.params["emissivity"].get() == "0.9"
+        invalid = ask({"op": "radiometry", "set": {"emissivity": 2}})
+        assert not invalid["ok"] and "Emissivity" in invalid["error"]
+        assert app.analysis.radiometry.emissivity == 0.9
+
+        assert ask({"op": "display", "set": {"range": "auto"}})["ok"]
+        assert app.settings.range_mode == "Auto percentile"
+        assert not errors
+    finally:
+        app.close()
+        deadline = time.monotonic() + 4
+        while app.worker.is_alive() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.02)
+        assert not app.worker.is_alive()
+    assert not socket_path.exists()

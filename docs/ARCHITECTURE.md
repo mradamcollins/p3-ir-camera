@@ -95,6 +95,14 @@ that need GUI state (regions, radiometry, capture metadata) are run on the Tk th
 (`--no-serve`), Unix-domain only, mode 0600 with a peer-UID check, refuses to replace a live
 viewer's socket, removes a stale one, and is closed before acquisition on shutdown.
 
+`display`, `radiometry` and `image as_shown` call `ThermalApp.apply_display`,
+`apply_radiometry` and `shown_image` through `UiCalls`. They set the same Tk variables
+as the widgets and reuse `update_settings`, `apply_isotherm` and the workspace's
+`apply_radiometry`, so the window, its controls and saved metadata stay consistent. The
+socket type-checks requests; the GUI checks state-dependent values (available sources,
+palette names, Radiometry ranges) before changing anything, so rejections are atomic and
+never open a dialog.
+
 ## Extension contracts
 
 - Add processing modes with explicit reset behavior; never modify `Frame.raw`.

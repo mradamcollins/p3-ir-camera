@@ -23,6 +23,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import socketserver
 import struct
@@ -179,6 +180,29 @@ class WorkerController:
             return self.ui_call(self.gui.capture_metadata)
         return {"snapshot_version": 2, "model": self.model, "demo": self.demo}
 
+    def _gui(self, name, *args):
+        """Call a ThermalApp hook on the Tk thread; ValueErrors become replies."""
+        if self.gui is None or self.ui_call is None:
+            raise RequestError("Needs the GUI viewer (not available headless)")
+        method = getattr(self.gui, name)
+        try:
+            return self.ui_call(lambda: method(*args))
+        except (ValueError, TypeError) as exc:
+            raise RequestError(str(exc)) from exc
+
+    def display(self, changes=None):
+        return self._gui("apply_display", changes) if changes else self._gui("display_state")
+
+    def radiometry(self, changes=None):
+        return (
+            self._gui("apply_radiometry", changes)
+            if changes
+            else self._gui("radiometry_state")
+        )
+
+    def shown_image(self):
+        return self._gui("shown_image")
+
 
 def _int(request, key, low, high, default=None):
     value = request.get(key, default)
@@ -200,6 +224,87 @@ def _number(request, key, low, high, default=None):
     ):
         raise RequestError(f"'{key}' must be a number in {low}..{high}")
     return float(value)
+
+
+def _flag(value, key):
+    if type(value) is not bool:
+        raise RequestError(f"'{key}' must be true or false")
+    return value
+
+
+def _display_changes(changes):
+    """Type-check a display 'set' object; state-dependent checks happen in the GUI."""
+    if not isinstance(changes, dict) or not changes:
+        raise RequestError("'set' must be a non-empty object")
+    numbers = {
+        "temporal_weight": (0.05, 1.0),
+        "dde_strength": (0.0, 4.0),
+        "peaking_threshold": (0.05, 0.95),
+    }
+    flags = ("clahe", "dde", "focus_peaking", "legend", "markers", "mirror")
+    known = {"source", "palette", "range", "rotation_quarters_ccw", "isotherm"}
+    result = {}
+    for key, value in changes.items():
+        if key in numbers:
+            result[key] = _number(changes, key, *numbers[key])
+        elif key in flags:
+            result[key] = _flag(value, key)
+        elif key in ("source", "palette"):
+            if not isinstance(value, str) or not value:
+                raise RequestError(f"'{key}' must be a name")
+            result[key] = value
+        elif key == "rotation_quarters_ccw":
+            result[key] = _int(changes, key, 0, 3)
+        elif key == "range":
+            if value == "auto":
+                result[key] = value
+            else:
+                if not isinstance(value, list) or len(value) != 2:
+                    raise RequestError("'range' must be \"auto\" or [min, max]")
+                bounds = {"min": value[0], "max": value[1]}
+                low = _number(bounds, "min", -273.15, 2000)
+                high = _number(bounds, "max", -273.15, 2000)
+                if high <= low:
+                    raise RequestError("range max must be greater than min")
+                result[key] = [low, high]
+        elif key == "isotherm":
+            if not isinstance(value, dict) or not value:
+                raise RequestError("'isotherm' must be an object")
+            iso = {}
+            for name, item in value.items():
+                if name == "enabled":
+                    iso[name] = _flag(item, "isotherm.enabled")
+                elif name in ("min", "max"):
+                    iso[name] = _number(value, name, -273.15, 2000)
+                elif name == "color":
+                    if not isinstance(item, str) or not re.fullmatch(
+                        r"#[0-9A-Fa-f]{6}", item
+                    ):
+                        raise RequestError("isotherm color must be like #FF00FF")
+                    iso[name] = item.upper()
+                else:
+                    raise RequestError(f"Unknown isotherm field {name!r}")
+            result[key] = iso
+        else:
+            raise RequestError(
+                f"Unknown display setting {key!r}; known: "
+                f"{sorted(known | set(numbers) | set(flags))}"
+            )
+    return result
+
+
+def _radiometry_changes(changes):
+    if not isinstance(changes, dict) or not changes:
+        raise RequestError("'set' must be a non-empty object")
+    result = {}
+    for key, value in changes.items():
+        if key in ("enabled", "atmospheric_correction", "live"):
+            result[key] = _flag(value, key)
+        elif key in ("emissivity", "reflected", "atmosphere", "distance", "humidity"):
+            result[key] = _number(changes, key, -1e6, 1e6)  # ranges: Radiometry
+        else:
+            raise RequestError(f"Unknown radiometry setting {key!r}")
+    return result
 
 
 def _stats(celsius, ys, xs):
@@ -243,6 +348,14 @@ class Service:
         "means/max/min over time to CSV.",
         "shutter": "Trigger shutter / flat-field calibration.",
         "gain": "mode=HIGH|LOW. Use HIGH for measurements.",
+        "display": "[set={...}]: read or change the GUI view: source, palette, "
+        "range ('auto' or [min, max]), temporal_weight, clahe, dde, dde_strength, "
+        "focus_peaking, peaking_threshold, rotation_quarters_ccw, mirror, legend, "
+        "markers, isotherm {enabled, min, max, color}. Display only: measurements "
+        "always use native RAW.",
+        "radiometry": "[set={...}]: read or change the GUI's experimental "
+        "correction: enabled, emissivity, reflected, atmosphere, distance, "
+        "humidity, atmospheric_correction, live. Affects 'rois' and the GUI.",
     }
 
     def __init__(self, tap, controller, output_dir=None):
@@ -417,9 +530,69 @@ class Service:
             unit="1/64 K (celsius = raw/64 - 273.15)" if native else "°C",
         )
 
+    def op_display(self, request):
+        changes = request.get("set")
+        if changes is None:
+            return {"display": self.controller.display()}
+        return {"display": self.controller.display(_display_changes(changes))}
+
+    def op_radiometry(self, request):
+        changes = request.get("set")
+        if changes is None:
+            return {"radiometry": self.controller.radiometry()}
+        return {
+            "radiometry": self.controller.radiometry(_radiometry_changes(changes))
+        }
+
+    def _image_as_shown(self, request):
+        """What the GUI displays: its source, palette, range, filters, isotherm and
+        orientation. Colors may not map to one temperature scale (CLAHE/DDE)."""
+        import cv2
+
+        scale = _int(request, "scale", 1, 8, 3)
+        path = self._out(request, "shown", ".png")
+        shown = self.controller.shown_image()
+        image = cv2.resize(
+            np.ascontiguousarray(shown["rgb"][..., ::-1]),
+            None,
+            fx=scale,
+            fy=scale,
+            interpolation=cv2.INTER_NEAREST,
+        )
+        if shown["legend"] is not None:
+            image = append_legend(image, shown["legend"])
+        success, encoded = cv2.imencode(".png", image)
+        if not success:
+            raise OSError("PNG encoder failed")
+        with atomic_output(path) as stream:
+            stream.write(encoded.tobytes())
+        display = shown["display"]
+        banded = shown["legend"] is not None and len(shown["legend"]) > 4
+        return {
+            "path": str(path),
+            "scale": scale,
+            "as_shown": True,
+            "age_s": round(time.monotonic() - shown["frame_timestamp"], 3),
+            "paused": shown["paused"],
+            "offline": shown["offline"],
+            "rotation_quarters_ccw": shown["rotation_quarters_ccw"],
+            "mirror": shown["mirror"],
+            "source": display["source"],
+            "palette": display["palette"],
+            "legend": None
+            if shown["legend"] is None
+            else "observed °C min/max per color band (local contrast filter active)"
+            if banded
+            else "linear scale",
+            "note": "oriented as displayed, no coordinate ticks; use 'image' "
+            "without as_shown for sensor coordinates",
+        }
+
     def op_image(self, request):
         import cv2
 
+        if request.get("as_shown"):
+            return self._image_as_shown(request)
         palette = str(request.get("palette", "Inferno"))
         if palette not in PALETTES:
             raise RequestError(f"palette must be one of {sorted(PALETTES)}")

@@ -11,7 +11,7 @@ import tkinter as tk
 import numpy as np
 
 from .acquisition import Acquisition
-from .analysis import AnalysisState
+from .analysis import AnalysisState, Radiometry
 from .analysis_ui import AnalysisWorkspace
 from .canvas import ThermalCanvas
 from .comparison_ui import ComparisonPanel
@@ -141,6 +141,146 @@ class ThermalApp:
         except (OSError, RuntimeError) as exc:
             logging.warning("Control socket disabled: %s", exc)
             self.control = None
+
+    # -- Control socket hooks: always called on the Tk thread (see UiCalls) -------
+
+    def display_state(self):
+        """Current view settings, in the vocabulary of the control socket."""
+        state = self.analysis
+        return {
+            "source": self.settings.mode,
+            "sources": [str(v) for v in self._combos["Source"].cget("values")],
+            "palette": self.settings.palette,
+            "palettes": list(PALETTES) + sorted(self.library.palettes),
+            "range": "auto"
+            if self.settings.range_mode != "Fixed"
+            else [self.settings.minimum, self.settings.maximum],
+            "temporal_weight": round(self.settings.alpha, 4),
+            "clahe": self.settings.clahe,
+            "dde": self.settings.detail,
+            "dde_strength": round(self.settings.dde_strength, 4),
+            "focus_peaking": self.peaking.get(),
+            "peaking_threshold": round(self.peaking_threshold.get(), 4),
+            "rotation_quarters_ccw": self.rotation,
+            "mirror": self.mirror,
+            "legend": self.show_legend.get(),
+            "markers": self.spots.get(),
+            "isotherm": {
+                "enabled": state.isotherm,
+                "min": state.iso_min,
+                "max": state.iso_max,
+                "color": state.iso_color,
+            },
+        }
+
+    def apply_display(self, changes):
+        """Apply type-checked changes through the same variables and paths as the
+        widgets. Everything is validated first, so a rejected request changes nothing."""
+        sources = self.display_state()["sources"]
+        if "source" in changes and changes["source"] not in sources:
+            raise ValueError(f"source must be one of {sources}")
+        palette = changes.get("palette")
+        if palette is not None and not (
+            palette in PALETTES or palette in self.library.palettes
+        ):
+            raise ValueError(
+                f"Unknown palette {palette!r}; see 'palettes' in the display state"
+            )
+        isotherm = changes.get("isotherm", {})
+        iso_low = isotherm.get("min", self.analysis.iso_min)
+        iso_high = isotherm.get("max", self.analysis.iso_max)
+        if iso_low > iso_high:
+            raise ValueError("Isotherm minimum must be ≤ maximum")
+
+        if "source" in changes:
+            self.mode.set(changes["source"])
+        if "range" in changes:
+            if changes["range"] == "auto":
+                self.fixed_scale.set(False)
+            else:
+                low, high = changes["range"]
+                self.fixed_scale.set(True)
+                self.low.set(repr(float(low)))
+                self.high.set(repr(float(high)))
+        for key, variable in (
+            ("temporal_weight", self.alpha),
+            ("clahe", self.clahe),
+            ("dde", self.detail),
+            ("dde_strength", self.dde_strength),
+            ("focus_peaking", self.peaking),
+            ("peaking_threshold", self.peaking_threshold),
+            ("legend", self.show_legend),
+            ("markers", self.spots),
+        ):
+            if key in changes:
+                variable.set(changes[key])
+        if "rotation_quarters_ccw" in changes:
+            self.rotation = changes["rotation_quarters_ccw"]
+            self.canvas.auto_fit = True
+        if "mirror" in changes and changes["mirror"] != self.mirror:
+            self.mirror = changes["mirror"]
+            if not self.offline:
+                self.save_preferences()
+        if isotherm and self.workspace is not None:
+            workspace = self.workspace
+            workspace.iso_enabled.set(isotherm.get("enabled", self.analysis.isotherm))
+            workspace.iso_min.set(repr(float(iso_low)))
+            workspace.iso_max.set(repr(float(iso_high)))
+            workspace.iso_color = isotherm.get("color", self.analysis.iso_color)
+            workspace.apply_isotherm()
+        if palette is not None:
+            self.palette_changed(palette)  # also applies every other setting
+        else:
+            self.update_settings()
+        self.status.set("View changed by control socket")
+        return self.display_state()
+
+    def radiometry_state(self):
+        params = self.analysis.radiometry
+        live = bool(self.workspace and self.workspace.live_correction.get())
+        return {
+            **asdict(params),
+            "live": live,
+            "active": bool(self.correction_active),
+            "emissivity_layers": len(self.analysis.layers),
+        }
+
+    def apply_radiometry(self, changes):
+        """Validate like the Apply button, then apply through the workspace."""
+        if self.workspace is None:
+            raise ValueError("Analysis workspace is not available")
+        fields = {
+            key: changes[key]
+            for key in Radiometry.__dataclass_fields__
+            if key in changes
+        }
+        params = Radiometry(**{**asdict(self.analysis.radiometry), **fields})
+        params.transmission()  # raises ValueError with the GUI's message
+        workspace = self.workspace
+        workspace.enabled.set(params.enabled)
+        workspace.atmos_enabled.set(params.atmospheric_correction)
+        for key, variable in workspace.params.items():
+            variable.set(repr(float(getattr(params, key))))
+        if "live" in changes:
+            workspace.live_correction.set(changes["live"])
+        workspace.apply_radiometry()
+        self.status.set("Radiometry changed by control socket")
+        return self.radiometry_state()
+
+    def shown_image(self):
+        """The image exactly as displayed (before focus peaking/mask overlays)."""
+        if self.frame is None or getattr(self, "export_rgb", None) is None:
+            raise ValueError("Nothing is displayed yet")
+        return {
+            "rgb": self.export_rgb.copy(),
+            "legend": self.canvas.legend_data if self.show_legend.get() else None,
+            "rotation_quarters_ccw": self.rotation,
+            "mirror": self.mirror,
+            "paused": self.paused,
+            "offline": self.offline,
+            "frame_timestamp": self.frame.timestamp,
+            "display": self.display_state(),
+        }
 
     def initial_layout(self):
         """Reserve usable space for the default controls and pixel readouts at startup."""

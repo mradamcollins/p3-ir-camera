@@ -316,3 +316,60 @@ def test_demo_acquisition_end_to_end(socket_path, capsys):
         worker.stop_event.set()
         worker.join(5)
         server.close()
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({}, "non-empty"),
+        ({"clahe": "yes"}, "'clahe'"),
+        ({"clahe": 1}, "'clahe'"),
+        ({"range": [30, 20]}, "greater"),
+        ({"range": [20]}, "auto"),
+        ({"range": "fixed"}, "auto"),
+        ({"rotation_quarters_ccw": 4}, "rotation"),
+        ({"temporal_weight": 0.0}, "temporal_weight"),
+        ({"dde_strength": 9}, "dde_strength"),
+        ({"isotherm": {"color": "magenta"}}, "#FF00FF"),
+        ({"isotherm": {"size": 3}}, "Unknown isotherm"),
+        ({"sharpen": True}, "Unknown display setting"),
+    ],
+)
+def test_display_changes_are_type_checked(changes, message):
+    from p3_thermal.control import RequestError, _display_changes
+
+    with pytest.raises(RequestError, match=message):
+        _display_changes(changes)
+
+
+def test_display_changes_normalize():
+    from p3_thermal.control import _display_changes, _radiometry_changes
+
+    assert _display_changes(
+        {"range": [20, 35], "clahe": True, "isotherm": {"color": "#ff00aa", "min": 40}}
+    ) == {"range": [20.0, 35.0], "clahe": True, "isotherm": {"color": "#FF00AA", "min": 40.0}}
+    assert _radiometry_changes({"emissivity": 0.95, "live": False}) == {
+        "emissivity": 0.95,
+        "live": False,
+    }
+
+
+def test_display_needs_gui_and_client_parses_settings(tmp_path):
+    tap = FrameTap()
+    tap.submit(frame())
+    service = Service(tap, WorkerController(lambda: None, "p3", True), tmp_path)
+    for request in (
+        {"op": "display"},
+        {"op": "radiometry", "set": {"emissivity": 0.9}},
+        {"op": "image", "as_shown": True},
+    ):
+        reply = service.handle(request)
+        assert not reply["ok"] and "GUI" in reply["error"]
+    args = client._parser().parse_args(
+        ["display", "palette=White hot", "clahe=true", "range=[20,35]"]
+    )
+    assert client._payload(args)["set"] == {
+        "palette": "White hot",
+        "clahe": True,
+        "range": [20, 35],
+    }

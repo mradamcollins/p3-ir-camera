@@ -146,7 +146,15 @@ p3ctl watch --duration 60 --rect 40 30 90 70 --spot 128 96   # time series to CS
 p3ctl snapshot board.npz              # native snapshot the GUI can open
 p3ctl record start run.p3v --seconds 30
 p3ctl gain HIGH                       # or: p3ctl shutter
+p3ctl display                         # the window's view settings
+p3ctl display palette=Turbo clahe=true 'range=[20,35]' rotation_quarters_ccw=1
+p3ctl image --as-shown                # exactly what the window shows
+p3ctl radiometry enabled=true emissivity=0.95
 ```
+
+`display` and `radiometry` change the open window through its own controls (they need the
+GUI, not `--headless`), and a rejected request changes nothing. Display settings never
+affect measurements; radiometric correction affects `rois` and the window, as in the GUI.
 
 Every reply is JSON; files (frames, images, CSV) are written to disk and the reply gives the
 path (default `$XDG_RUNTIME_DIR/p3-viewer/`). Coordinates are native sensor pixels — `x`

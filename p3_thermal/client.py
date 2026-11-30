@@ -8,6 +8,10 @@ Examples::
     p3ctl region 128 96 140 96 --kind circle
     p3ctl stats --avg 16
     p3ctl image --rois                  # PNG path in the reply
+    p3ctl display                       # current GUI view settings
+    p3ctl display palette=Turbo clahe=true 'range=[20,35]'
+    p3ctl image --as-shown              # exactly what the window shows
+    p3ctl radiometry enabled=true emissivity=0.95
     p3ctl watch --duration 60 --interval 1 --rect 40 30 90 70 --spot 128 96
     p3ctl send '{"op": "help"}'
 """
@@ -76,7 +80,23 @@ def _parser():
     p.add_argument("--scale", type=int)
     p.add_argument("--range", nargs=2, type=float, metavar=("MIN", "MAX"))
     p.add_argument("--rois", action="store_true", help="Draw GUI regions")
+    p.add_argument(
+        "--as-shown",
+        action="store_true",
+        help="Render exactly what the GUI shows (its filters, palette, orientation)",
+    )
     averaged(p)
+    for name, text in (
+        ("display", "Read or change the GUI view (palette, range, filters, …)"),
+        ("radiometry", "Read or change the GUI's emissivity/correction"),
+    ):
+        p = sub.add_parser(name, help=text)
+        p.add_argument(
+            "settings",
+            nargs="*",
+            metavar="KEY=VALUE",
+            help="VALUE is JSON when it parses (true, 0.95, [20,35]), else text",
+        )
     p = sub.add_parser("snapshot", help="Save an NPZ snapshot the GUI can open")
     p.add_argument("path")
     p.add_argument("--overwrite", action="store_true")
@@ -102,6 +122,17 @@ def _parser():
     return parser
 
 
+def _setting(item):
+    key, separator, text = item.partition("=")
+    if not separator or not key:
+        raise SystemExit(f"p3ctl: expected KEY=VALUE, got {item!r}")
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = text  # bare words such as palette names
+    return key, value
+
+
 def _payload(args):
     if args.op == "send":
         return json.loads(args.json)
@@ -115,7 +146,7 @@ def _payload(args):
     elif args.op == "frame":
         payload.update({k: v for k, v in (("path", args.path), ("raw", args.raw)) if v})
     elif args.op == "image":
-        for key in ("path", "palette", "scale", "rois"):
+        for key in ("path", "palette", "scale", "rois", "as_shown"):
             if getattr(args, key):
                 payload[key] = getattr(args, key)
         if args.range:
@@ -137,6 +168,8 @@ def _payload(args):
             payload["path"] = args.path
     elif args.op == "gain":
         payload["mode"] = args.mode
+    elif args.op in ("display", "radiometry") and args.settings:
+        payload["set"] = dict(_setting(item) for item in args.settings)
     return payload
 
 
