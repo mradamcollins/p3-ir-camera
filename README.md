@@ -67,14 +67,17 @@ Project installation supplies Python dependencies, including NumPy, OpenCV, PyUS
 
 ### USB access on Linux
 
-Put these rules in `/etc/udev/rules.d/99-p3-ir.rules`:
+Put these rules in `/etc/udev/rules.d/70-p3-ir.rules`. The number matters: `uaccess` is only
+turned into a device ACL by `73-seat-late.rules`, so a rule that sorts after it (such as
+`99-…`) tags the camera too late and leaves it root-only.
 
 ```udev
 SUBSYSTEM=="usb", ATTR{idVendor}=="3474", ATTR{idProduct}=="45c2", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTR{idVendor}=="3474", ATTR{idProduct}=="45a2", TAG+="uaccess"
 ```
 
-Reload using `sudo udevadm control --reload-rules`, then reconnect the camera. These rules grant access to the active local desktop session.
+Reload using `sudo udevadm control --reload-rules`, then reconnect the camera (or run
+`sudo udevadm trigger --attr-match=idVendor=3474`). These rules grant access to the active local desktop session.
 
 ### Other platforms
 
