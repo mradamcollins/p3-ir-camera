@@ -127,6 +127,33 @@ See [operation details](docs/OPERATIONS.md) for exact scale behavior, persistenc
 
 Help opens a large scrollable panel in the main workspace and documents every registered shortcut, mouse navigation and all tool categories. In Compare, image shortcuts target the last clicked A/B image; text fields keep their standard editing shortcuts.
 
+## Scripting and agents
+
+While the viewer runs it serves a private local socket, so scripts and AI agents can take
+measurements without closing it: the viewer stays the only program using the camera.
+`p3-viewer --headless` runs the same socket with no window; `--no-serve` turns it off.
+
+```sh
+p3ctl status                          # camera, gain, frame rate, frame age
+p3ctl spot 128 96 --avg 32            # °C at a pixel, averaged over 32 new frames
+p3ctl region 40 30 90 70              # min/max/mean/std + hottest/coldest pixel
+p3ctl rois                            # stats for the regions drawn in the GUI
+p3ctl image --rois                    # PNG with legend, coordinate ticks, hot/cold markers
+p3ctl watch --duration 60 --rect 40 30 90 70 --spot 128 96   # time series to CSV
+p3ctl snapshot board.npz              # native snapshot the GUI can open
+p3ctl record start run.p3v --seconds 30
+p3ctl gain HIGH                       # or: p3ctl shutter
+```
+
+Every reply is JSON; files (frames, images, CSV) are written to disk and the reply gives the
+path (default `$XDG_RUNTIME_DIR/p3-viewer/`). Coordinates are native sensor pixels — `x`
+column, `y` row, (0, 0) top-left — regardless of the GUI's rotation or mirror. Temperatures
+are apparent (`raw / 64 − 273.15`); `rois` applies the GUI's radiometric correction when it
+is enabled. The socket is `$XDG_RUNTIME_DIR/p3-viewer/control.sock` (mode 0600, peer UID
+checked): it never listens on the network, and it can only do what the GUI can — read frames,
+shutter and HIGH/LOW gain. The protocol is one JSON object per line; `p3ctl help` lists every
+operation, and `p3ctl send '{"op": "stats", "avg": 8}'` sends any request directly.
+
 ## Camera behavior and limitations
 
 Unplugging the camera **does not close the application**. The live view displays a disconnected status and retries every two seconds after cleanup. Reconnecting resumes viewing; imported offline frames remain visible during USB failures. Reconnect expedites a pending attempt. Closing waits for acquisition and recording cleanup.

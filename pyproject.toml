@@ -43,6 +43,7 @@ Repository = "https://github.com/jvdillon/p3-ir-camera"
 
 [project.scripts]
 p3-viewer = "p3_viewer:main"
+p3ctl = "p3_thermal.client:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -7,6 +7,8 @@
 | `p3_viewer.py` | CLI and Tk startup; importing does not open USB or a window. |
 | `p3_camera.py` | USB protocol, models, frame decoding and native temperature conversion. No GUI dependency. |
 | `acquisition.py` | Immutable-field `Frame` container, sole camera owner, command/event queues and latest-frame delivery. |
+| `control.py` | Local control socket for scripts/agents: `FrameTap` consumer, JSON-lines `Service`, Tk-thread `UiCalls`, headless runner. |
+| `client.py` | `p3ctl` command-line client for the control socket. |
 | `processing.py` | Display settings, normalization, temporal filtering, CLAHE, DDE, LUTs and orientation. |
 | `canvas.py` | Viewport rendering, sensor-coordinate picking, zoom/pan, ROI previews, annotations and legend. |
 | `app.py` | Session state, theme, controls, offline/live transitions and Tk polling. |
@@ -31,6 +33,7 @@ Module names without paths refer to `p3_thermal/`.
 ```text
 USB / demo → Acquisition → Frame(raw, brightness, timestamp)
                             ├→ Recorder queue → SQLite
+                            ├→ FrameTap → control socket (p3ctl / agents)
                             └→ latest-frame GUI queue
                                 ├→ AnalysisState → measured temperatures
                                 └→ Processor → RGB → orientation → ThermalCanvas
@@ -77,6 +80,20 @@ Recording completion is observed during regular UI polling. `pending_recording` 
 `AnalysisState` holds radiometric parameters, regions, masks and isotherm settings. Its revision invalidates display caches. Later enabled masks override earlier ones. Shape changes clear incompatible spatial data. Masks use packed-bit metadata in NPZ; optional `corrected_celsius` is an export convenience, while imports recompute from original RAW and parameters.
 
 The recording thread alone owns the write connection. `submit` samples FPS and enqueues; it does not perform disk I/O on the acquisition thread. `Sequence` uses short-lived read-only connections. Time-profile computation uses a background thread and a copy of analysis settings. Playback schedules frames using their actual timestamp differences.
+
+## Control socket
+
+`ThermalApp` (or `run_headless`) owns one `FrameTap`, assigned to every `Acquisition` it
+creates, so reconnects need no re-wiring. `FrameTap.submit` runs on the acquisition thread:
+it only swaps the latest frame under a condition variable and forwards to API recordings.
+Socket handlers run on their own threads and compute from native RAW; averaging waits for
+new frames rather than reusing one. Camera commands are queued as
+`(command, value, Future)`; `Acquisition` resolves the future, so callers get the result or
+error instead of a status-bar event, and pending futures fail when the worker stops. Requests
+that need GUI state (regions, radiometry, capture metadata) are run on the Tk thread through
+`UiCalls`, which `poll()` drains every 40 ms, and receive copies. The socket is opt-out
+(`--no-serve`), Unix-domain only, mode 0600 with a peer-UID check, refuses to replace a live
+viewer's socket, removes a stale one, and is closed before acquisition on shutdown.
 
 ## Extension contracts
 

@@ -3,6 +3,7 @@
 from dataclasses import asdict
 from tkinter import ttk
 
+import logging
 import queue
 import time
 import tkinter as tk
@@ -14,6 +15,7 @@ from .analysis import AnalysisState
 from .analysis_ui import AnalysisWorkspace
 from .canvas import ThermalCanvas
 from .comparison_ui import ComparisonPanel
+from .control import ControlServer, FrameTap, Service, UiCalls, WorkerController
 from .export import (
     load_raw_image,
     load_snapshot,
@@ -47,9 +49,13 @@ class ThermalApp:
 
     RECONNECT_DELAY = 2.0
 
-    def __init__(self, root, model="p3", demo=False):
+    def __init__(self, root, model="p3", demo=False, serve=True, socket_path=None):
         self.root, self.model, self.demo = root, model, demo
         self.worker = None
+        # Every Acquisition feeds this tap; the control socket reads from it.
+        self.tap = FrameTap()
+        self.ui_calls = UiCalls()
+        self.control = None
         self.frame = None
         self.analysis = AnalysisState()
         self.analysis_shape = None
@@ -119,7 +125,22 @@ class ThermalApp:
         for binding, _, _, action in SHORTCUTS:
             root.bind(binding, lambda event, name=action: self.shortcut(event, name))
         self.connect()
+        if serve:
+            self.start_control(socket_path)
         self._poll_id = self.root.after(40, self.poll)
+
+    def start_control(self, socket_path=None):
+        """Local agent/script socket; failure leaves the viewer fully usable."""
+        controller = WorkerController(
+            lambda: self.worker, self.model, self.demo, self.ui_calls, gui=self
+        )
+        try:
+            self.control = ControlServer(
+                Service(self.tap, controller), socket_path
+            ).start()
+        except (OSError, RuntimeError) as exc:
+            logging.warning("Control socket disabled: %s", exc)
+            self.control = None
 
     def initial_layout(self):
         """Reserve usable space for the default controls and pixel readouts at startup."""
@@ -551,6 +572,7 @@ class ThermalApp:
         self._render_key = None
         self.worker = Acquisition(self.model, self.demo)
         self.worker.recorder = self.recorder
+        self.worker.tap = self.tap
         self.worker.start()
 
     def ensure_comparison_stream(self):
@@ -562,6 +584,7 @@ class ThermalApp:
         self._retry_at = time.monotonic() + self.RECONNECT_DELAY
         self.worker = Acquisition(self.model, self.demo)
         self.worker.recorder = self.recorder
+        self.worker.tap = self.tap
         self.worker.start()
 
     def command(self, name, value):
@@ -625,6 +648,7 @@ class ThermalApp:
                     self.connect()
         if self.workspace is not None:
             self.workspace.update_values()
+        self.ui_calls.run_pending()
         if time.monotonic() >= self._translation_at:
             self.translator.refresh()
             self._translation_at = time.monotonic() + 0.2
@@ -1069,6 +1093,10 @@ class ThermalApp:
     def close(self):
         """Keep event processing alive until the USB owner completes cleanup."""
         self.closing = True
+        self.ui_calls.close()
+        if self.control is not None:
+            self.control.close()
+            self.control = None
         if self.workspace:
             self.workspace.stop_playback()
         self.root.after_cancel(self._poll_id)
